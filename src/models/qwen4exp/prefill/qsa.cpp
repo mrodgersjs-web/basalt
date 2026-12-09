@@ -29,7 +29,10 @@ using namespace detail;
 
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // ======================= QSA =======================
-    const core::QsaState& st = ss.qsa_states[qsa_index];
+    const int64_t l = v.layer();
+    const int pass = cur_step ? cur_step->pass : 0;
+    const int64_t qi = cur_step ? cur_step->qsa_slot : qsa_index;
+    const core::QsaState& st = ss.qsa_states[(size_t) (qi - ss.qsa_ord0)];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                           *wik = need(v, "indexer.k_proj.weight", err),
@@ -53,6 +56,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
+        if (loop_on) {
+            basalt::kernels::loop_lora_add_bf16_to_bf16(m.mixed_bf, (int) N, m.Qfb, (int) (2 * ZV), pass, l,
+                                                        basalt::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
+            basalt::kernels::loop_lora_add_bf16_to_bf16(m.mixed_bf, (int) N, m.Kb, 512, pass, l,
+                                                        basalt::kernels::LoopTarget::kQsaK, (int) T, m.cs);
+            basalt::kernels::loop_lora_add_bf16_to_bf16(m.mixed_bf, (int) N, m.Vb, 512, pass, l,
+                                                        basalt::kernels::LoopTarget::kQsaV, (int) T, m.cs);
+        }
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -65,6 +76,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err) ||
                    !indexer_bf16()) {
             return false;
+        }
+        if (loop_on) {
+            basalt::kernels::loop_lora_add_bf16_to_f32(m.mixed_bf, (int) N, m.Qf, (int) (2 * ZV), pass, l,
+                                                       basalt::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
+            basalt::kernels::loop_lora_add_bf16_to_f32(m.mixed_bf, (int) N, m.Kc, 512, pass, l,
+                                                       basalt::kernels::LoopTarget::kQsaK, (int) T, m.cs);
+            basalt::kernels::loop_lora_add_bf16_to_f32(m.mixed_bf, (int) N, m.Vc, 512, pass, l,
+                                                       basalt::kernels::LoopTarget::kQsaV, (int) T, m.cs);
         }
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
@@ -133,7 +152,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         // which state this ran on, so a call that names the wrong one says so: the layer, its QSA ordinal, the
         // session's layer range and cells, and the state's own cells.
         err = std::string("prefill indexer: layer ") + std::to_string(v.layer()) + " (state " +
-              std::to_string(qsa_index) + " of session [" + std::to_string(ss.layer_lo) + ", " +
+              std::to_string(qi) + " of session [" + std::to_string(ss.layer_lo) + ", " +
               std::to_string(ss.layer_hi) + ") cells " + std::to_string(ss.max_cells) + ", states " +
               std::to_string(ss.qsa_ord0) + " +" + std::to_string(ss.qsa_alloc) + ", state cells " +
               std::to_string(st.max_cells) + "): " + e.what();
@@ -240,7 +259,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         cudaStreamSynchronize((cudaStream_t) m.cs);
         if (cudaMemcpy(ids.data(), m.sel_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
             if (FILE* f = std::fopen(dump, "ab")) {
-                const int64_t head[4] = {(int64_t) qsa_index, p0, (int64_t) T, (int64_t) m.cap};
+                const int64_t head[4] = {(int64_t) qi, p0, (int64_t) T, (int64_t) m.cap};
                 std::fwrite(head, sizeof head, 1, f);
                 std::fwrite(ids.data(), sizeof(int32_t), ids.size(), f);
                 std::fclose(f);
@@ -294,6 +313,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
+    if (loop_on)
+        basalt::kernels::loop_lora_add_f16_to_bf16(m.attn_h, (int) ZV, m.bo, (int) N, pass, l,
+                                                   basalt::kernels::LoopTarget::kQsaO, (int) T, m.cs);
     ++qsa_index;
     return true;
 }

@@ -37,6 +37,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/kv_q4.cu
   src/models/qwen4exp/kernels/fused_gr.cu
   src/models/qwen4exp/kernels/cvec.cu
+  src/models/qwen4exp/kernels/loop_adapter.cu
   src/models/qwen4exp/kernels/qsa_decode_attn.cu
   src/models/qwen4exp/kernels/qsa_dec_attn.cu
   src/models/qwen4exp/kernels/qsa_dec_fused.cu
@@ -75,7 +76,7 @@ set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8
-                      model_qwen4exp_prompt_attn)
+                      model_qwen4exp_prompt_attn ${_gpu_blas_target})
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
 add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/expert_dispatch.cpp

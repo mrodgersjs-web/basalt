@@ -94,8 +94,14 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
         copy_i32_from_mapped((int32_t*) segb_, (const int32_t*) m_segb_, (int64_t) R * kSegRowWords, cs_);
         copy_i32_from_mapped((int32_t*) segf_, (const int32_t*) m_segf_, (int64_t) std::min<int64_t>(R, segf_cap_) * kSegRowWords, cs_);
         copy_i32_from_mapped((int32_t*) d_qrows_, (const int32_t*) m_qseg_, (int64_t) (kQsaSegMaxRows + kVerifyMaxT) * kQsaSegWords, cs_);
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        const auto sched = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        int64_t gdn_index = -1; int n_gdn_layers = 0;
+        for (const auto& stp : sched) {
+            if (stp.gdn_slot < 0) continue;
+            if (gdn_index < 0) gdn_index = stp.gdn_slot;
+            ++n_gdn_layers;
+        }
+        if (gdn_index < 0) gdn_index = 0;
         {   // every segment's GDN layers in one launch (the keep counts come from the table)
             GdnCommitSeg ga;
             ga.rows = segf_; ga.state_off = (size_t) gdn_index * gdn_floats; ga.state_stride = gdn_floats;
@@ -103,24 +109,26 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
             ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
             ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
             ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_rows = (int) std::min<int64_t>(R, segf_cap_);
-            ga.single_in_place = batch_gdn_in_place(g.n_embd) ? 1 : 0;
-            for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
+            ga.single_in_place = (!loop_adapter().loaded() && batch_gdn_in_place(g.n_embd)) ? 1 : 0;
+            ga.n_layers = n_gdn_layers;
             gdn_commit_layers_seg(ga, cs_, kCommitBlocks);
         }
         {   // every QSA layer's indexer tail restore and appends, per segment, in one launch
             QsaSegCommit qc;
             qc.segs = d_qsegs_; qc.pos = commitb_ + 2; qc.pos_stride = (int) CB; qc.epsilon = EPS; qc.n_seg = R;
             qc.rope_pos = pos_ + MT * g.n_head; qc.rope_stride = (int) g.n_head_kv;   // the window's rows, as its appends rotated them
-            for (int64_t l = lb_; l < le_ && ok; ++l) {
-                if (!is_qsa_layer(g, l)) continue;
+            for (const auto& stp : sched) {
+                if (!ok) break;
+                if (stp.qsa_slot < 0) continue;
+                const int64_t l = stp.layer;
+                const int64_t qi = stp.qsa_slot;
                 const LayerView v(*wt_, l);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn || qc.n_layers >= kQsaCommitMaxLayers) { ok = false; break; }
                 QsaSegCommitLayer& q = qc.layer[qc.n_layers++];
-                q.slots = d_qslots_[(size_t) qsa_index];
-                q.raw = idx_raw_L_ + (size_t) (qsa_index * MT) * ID;
+                q.slots = d_qslots_[(size_t) qi];
+                q.raw = idx_raw_L_ + (size_t) (qi * MT) * ID;
                 q.gamma = (const float*) wikn->data;
-                ++qsa_index;
             }
             if (ok) native_qsa_indexer_commit_seg(qc, s, rope_scaling(), cs_);
         }

@@ -31,9 +31,9 @@ struct Verifier::WindowRecorder {
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
     void stamp(int64_t l, int i) const {
-        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
+        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) ((loop_on ? (int64_t) sched_k : l) * kProfPer + i), cs);
     }
-    bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+    bool lazy_step(const kernels::LoopStep* s) const { return lazy && s != nullptr && s->gdn_slot >= 0 && s->gdn_slot > gdn_first; }
 
     Verifier& v_;
     int T;
@@ -65,6 +65,10 @@ struct Verifier::WindowRecorder {
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
     // the chain's kernels let their dependents in early (pdl.hpp), which stage their weights
     const bool pdl2 = pdl && kernels::pdl2_requested();
+    const bool loop_on = kernels::loop_adapter().loaded();
+    const std::vector<kernels::LoopStep> sched = kernels::build_loop_schedule(g.n_layers, g.qsa_interval, v_.lb_, v_.le_);
+    size_t sched_k = 0;
+    const kernels::LoopStep* cur_step = nullptr;
 
     bool ple_side = false;
     bool ple_open = false;   // the PLE side branch is forked and not joined yet

@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "context.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
@@ -146,6 +147,10 @@ int sessions(Context& context) {
         }
         // this stage's fused hyper-connection reads need its device's copies
         if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {
+            basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+            return 1;
+        }
+        if (basalt::kernels::loop_adapter().loaded() && !basalt::kernels::loop_adapter_replicate(err)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
             return 1;
         }

@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -39,6 +40,7 @@ struct Prefill::Impl {
     std::vector<void*> owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *inj = nullptr;
+    float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;
     float* grs = nullptr;                    // the hyper-connection read's row scales (T x 4)
     // R's rows in BF16 inside a chunk (the first half of R's FP32 allocation; FP32 between chunks: r_widen/r_narrow)
     uint16_t* Rb = nullptr;

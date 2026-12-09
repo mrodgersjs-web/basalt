@@ -31,7 +31,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     using namespace basalt::kernels;
     if (g.dense()) return layer_tail(l);   // the feed-forward ran in `pre`
     const int n = T;
-    const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
+    const uint32_t ring = (uint32_t) ((loop_on ? (int64_t) sched_k : (l - v_.lb_)) + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
     int32_t* pl = v_.plan_;
     const int32_t* p_counts = pl;
@@ -64,15 +64,16 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         DmPlan* P = v_.dm_->plan;
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits
-        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
+        const kernels::LoopStep* nx_step = (sched_k + 1 < sched.size()) ? &sched[sched_k + 1] : nullptr;
+        const bool lz_next = lazy && nx_step != nullptr && (lazy_step(nx_step) || is_qsa_layer(g, nx_step->layer));
         if (lz_next) {
             GdnLazyPf pf;
             {
-                const LayerView nv(wt, l + 1);
+                const LayerView nv(wt, nx_step->layer);
                 const char* names_gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"};
                 const char* names_qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
                                            "indexer.k_proj.weight", "attn_output.weight"};
-                const bool qsa = is_qsa_layer(g, l + 1);
+                const bool qsa = is_qsa_layer(g, nx_step->layer);
                 const int nr = qsa ? 6 : 3;
                 int r = 0;
                 auto add = [&](const void* p, uint64_t b) {
@@ -104,7 +105,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaEventRecord(v_.lz_fork_, cs);
             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
-                            lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
+                            lazy_step(nx_step) ? (int) (nx_step->gdn_slot - gdn_first) : 0,
                             v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, v_.fin_blocks_, &pf);
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
@@ -116,7 +117,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             ga.plan = P; ga.xq = v_.nat_xq_;
             { ga.ring_on = true; ga.ring = glue_ring; }
             if (v_.dm_->landed_pin != nullptr) {
-                ga.landed = v_.dm_->landed + (l - v_.lb_);
+                ga.landed = v_.dm_->landed + (loop_on ? (int64_t) sched_k : (l - v_.lb_));
                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
@@ -167,10 +168,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
             const bool timed = v_.batch_rec_ && v_.link_st_ != nullptr && !v_.prof_on_;
-            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, cs);
+            const int64_t ls_idx = loop_on ? (int64_t) sched_k : (l - v_.lb_);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * ls_idx, 0, cs);
             fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
             rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
-            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, cs);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * ls_idx, 1, cs);
         }
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
@@ -210,7 +212,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
-    } else if (n == 1 && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
+    } else if (n == 1 && (sched_k + 1 < sched.size()) && !cvec().covers(l) && !(loop_on && cur_step && cur_step->materialize_after) && dec_hc && K <= 16) {
         // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token
         comb_def = true;
@@ -237,11 +239,31 @@ void Verifier::WindowRecorder::flush_comb() {
 bool Verifier::WindowRecorder::layer_tail(int64_t l) {
     using namespace basalt::kernels;
     const int n = T;
-    if (l == g.n_layers - 1) {
+    const LoopStep* ls = cur_step;
+    const int pass = ls ? ls->pass : 0;
+    const bool final_step = loop_on ? (sched_k + 1 == sched.size()) : (l == g.n_layers - 1 && v_.le_ == g.n_layers);
+    auto loop_after = [&] {
+        if (!loop_on || ls == nullptr) return;
+        if (ls->save_anchor_after)
+            cudaMemcpyAsync(v_.R_anchor_, Rt(0), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+        if (ls->save_mprev_after) {
+            if (pass == 0 && loop_adapter().cd_omega != 0.0f)
+                cudaMemcpyAsync(v_.R_m0_, Rt(0), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+            if (pass == loop_adapter().num_passes - 1 && loop_adapter().cd_omega != 0.0f)
+                loop_cd_hidden(Rt(0), v_.R_m0_, Rt(0), loop_adapter().cd_omega, n, cs);
+            cudaMemcpyAsync(v_.R_mprev_, Rt(0), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+        }
+    };
+    if (final_step) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
             if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            if (loop_on && ls && ls->materialize_after) loop_after();
         }
+    } else if (loop_on && ls && ls->materialize_after) {
+        for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
+        if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+        loop_after();
     } else if (cvec().covers(l)) {
         cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
     }

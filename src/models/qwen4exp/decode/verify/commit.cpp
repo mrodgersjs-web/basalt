@@ -43,11 +43,17 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) c
 // the stage's GDN layers from its first (only that one when the later ones are lazy)
 basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
     const ModelGeometry& g = *g_;
-    int64_t gdn_index = 0;
-    for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
+    const auto sched = basalt::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    int64_t gdn_index = -1;
+    int n_gdn = 0;
+    for (const auto& stp : sched) {
+        if (stp.gdn_slot < 0) continue;
+        if (gdn_index < 0) gdn_index = stp.gdn_slot;
+        ++n_gdn;
+    }
+    if (gdn_index < 0) gdn_index = 0;
     basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index);
-    ga.n_layers = 0;
-    for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
+    ga.n_layers = n_gdn;
     if (lazy_on()) ga.n_layers = std::min(ga.n_layers, 1);
     return ga;
 }
@@ -82,9 +88,14 @@ bool Verifier::settle_commit(std::string& err) {
 // the stage's GDN layers after its first, the lazy ones
 basalt::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
     const ModelGeometry& g = *g_;
-    int64_t gdn_index = 0, n = 0;
-    for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
-    for (int64_t l = lb_; l < le_; ++l) n += is_qsa_layer(g, l) ? 0 : 1;
+    const auto sched = basalt::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    int64_t gdn_index = -1, n = 0;
+    for (const auto& stp : sched) {
+        if (stp.gdn_slot < 0) continue;
+        if (gdn_index < 0) gdn_index = stp.gdn_slot;
+        ++n;
+    }
+    if (gdn_index < 0) gdn_index = 0;
     basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index + 1);
     ga.n_layers = (int) std::max<int64_t>(n - 1, 0);
     return ga;
@@ -133,26 +144,28 @@ bool Verifier::capture_commit(std::string& err) {
     bool ok = true;
     try {
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 3), cm_);
-        const int64_t nG = g.n_gdn_layers();
+        const int64_t nG = g.n_gdn_layers() + basalt::kernels::loop_extra_gdn_slots(lb_, le_, g.qsa_interval);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT + nG, cm_);
         gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT + nG, m_pend_, cm_);
-        int64_t qsa_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
+        const auto sched = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
         {   // every QSA layer's indexer appends in one launch, every GDN layer's replay in another
             const GdnCommitLayers ga = commit_gdn_args();
             QsaCommitLayers qa;
             qa.pos = commit_ + 2; qa.epsilon = EPS; qa.n_tok = (int) MT;
             // the kept rows rotate as the window's appends did (pos_ holds them until the next window, after this graph)
             qa.rope_pos = pos_ + MT * g.n_head; qa.rope_stride = (int) g.n_head_kv;
-            for (int64_t l = lb_; l < le_ && ok; ++l) {
-                if (!is_qsa_layer(g, l)) continue;
+            for (const auto& stp : sched) {
+                if (!ok) break;
+                if (stp.qsa_slot < 0) continue;
+                const int64_t l = stp.layer;
+                const int64_t qi = stp.qsa_slot;
                 const LayerView v(*wt_, l);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn || qa.n_layers >= kQsaCommitMaxLayers) { ok = false; break; }
-                const QsaState& st = ss.qsa_states[qsa_index + qa.n_layers];
+                const QsaState& st = ss.qsa_states[(size_t) (qi - ss.qsa_ord0)];
                 QsaCommitLayer& q = qa.layer[qa.n_layers++];
-                q.raw = idx_raw_L_ + (size_t) ((qsa_index + qa.n_layers - 1) * MT) * ID;
-                q.tail_snap = tail_snap_ + (size_t) (qsa_index + qa.n_layers - 1) * TS;
+                q.raw = idx_raw_L_ + (size_t) qi * MT * ID;
+                q.tail_snap = tail_snap_ + (size_t) qi * TS;
                 q.gamma = (const float*) wikn->data;
                 q.tail = st.idx_tail; q.dead = st.idx_dead; q.pooled = st.idx_pooled; q.block_pos = st.idx_block_pos;
                 q.max_cells = (int) st.max_cells; q.pooled_stride = (int) st.idx_pooled_stride;
@@ -190,18 +203,16 @@ bool Verifier::commit_in_window() const {
     const ModelGeometry& g = *g_;
     if (last_t_ != 1 || last_batch_ || in_place_run_ < 0 || lazy_on() || gs_split_ || gs_commit_pending_) return false;
     const std::vector<uint8_t>& ip = in_place_[in_place_run_];
-    int64_t gi = 0;
-    for (int64_t l = 0; l < lb_; ++l) gi += is_qsa_layer(g, l) ? 0 : 1;
-    for (int64_t l = lb_; l < le_; ++l) {
-        if (is_qsa_layer(g, l)) continue;
+    for (const auto& stp : basalt::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_)) {
+        if (stp.gdn_slot < 0) continue;
+        const int64_t gi = stp.gdn_slot;
         if ((size_t) gi >= ip.size() || ip[(size_t) gi] == 0) return false;
-        ++gi;
     }
     return true;
 }
 
 void Verifier::stage_commit(int n_keep) {
-    const int64_t nG = g_->n_gdn_layers();
+    const int64_t nG = g_->n_gdn_layers() + basalt::kernels::loop_extra_gdn_slots(lb_, le_, g_->qsa_interval);
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;

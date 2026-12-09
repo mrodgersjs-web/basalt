@@ -43,7 +43,8 @@ using namespace verify_detail;
 // The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)
 bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
     if (link_st_ == nullptr) return false;
-    out.assign((size_t) (le_ - lb_) * 2, 0);
+    const size_t nr = std::max<size_t>((size_t) (le_ - lb_), basalt::kernels::loop_adapter().loaded() ? basalt::kernels::build_loop_schedule(g_->n_layers, g_->qsa_interval, lb_, le_).size() : 0);
+    out.assign(nr * 2, 0);
     const OnDevice on_device(device_);
     return cudaMemcpy(out.data(), link_st_, out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
 }
@@ -91,7 +92,7 @@ bool Verifier::dm_init(std::string& err) {
     dm_ = d;
     dm_rows_ = std::min(max_t_, rows);
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
-    d->rings = le_ - lb_;
+    d->rings = (int64_t) basalt::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_).size();
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
     bool ok = cudaMalloc((void**) &d->res0, (size_t) LE * 4) == cudaSuccess &&

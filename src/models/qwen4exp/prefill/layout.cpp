@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
@@ -98,7 +99,7 @@ uint64_t gdn_set_bytes(size_t T, bool native_dense) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint16_t>(T * C, ok); a.take<uint16_t>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok); a.take<uint16_t>(T * ZV, ok);
-    if (native_dense) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for a native out projection
+    if (native_dense || basalt::kernels::loop_adapter().loaded()) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for a native out projection
     return a.used;
 }
 // the hyper-connection's rows kept between halves: the bottleneck, and with BF16 matrices the gated rows, the
@@ -339,6 +340,11 @@ bool Prefill::carve(size_t T, void* alloc) {
     bool ok = true;
     m.R = o.take<float>(T * D, ok);
     m.Rb = (uint16_t*) m.R;
+    if (basalt::kernels::loop_adapter().loaded()) {
+        m.R_anchor = o.take<float>(T * D, ok);
+        m.R_mprev = o.take<float>(T * D, ok);
+        m.R_m0 = o.take<float>(T * D, ok);
+    }
     m.inj = o.take<float>(T * HC, ok);
     m.grs = o.take<float>(T * HC, ok);   // the row scales: written by the hc read, read by the next mix
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
@@ -397,7 +403,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
-        if (m.g->native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
+        if (m.g->native_dense || basalt::kernels::loop_adapter().loaded()) m.yn = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         if (m.qsa_bf16) {
@@ -517,6 +523,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
     // activations (the other hyper-connection rows live in the region).
     f(T * D);
+    if (basalt::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); }
     f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);

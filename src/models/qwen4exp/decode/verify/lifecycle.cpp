@@ -137,7 +137,8 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() + basalt::kernels::loop_extra_gdn_slots(lb_, le_, g.qsa_interval));
+    const uint64_t nQ = (uint64_t) (g.n_qsa_layers() + basalt::kernels::loop_extra_qsa_slots(lb_, le_, g.qsa_interval));
     const uint64_t HS = (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::ple_hc_dim();
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD),
@@ -147,6 +148,13 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
     pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T + nG);
     ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
+    if (basalt::kernels::loop_adapter().loaded()) {
+        R_anchor_ = b.take<float>(T * HC * N);
+        R_mprev_ = b.take<float>(T * HC * N);
+        R_m0_ = b.take<float>(T * HC * N);
+        ab_alpha_ = b.take<float>(T * HV);
+        ab_beta_ = b.take<float>(T * HV);
+    }
     mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
     inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
     lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
@@ -275,7 +283,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, IQ = (uint64_t) g.idx_q_heads;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers();
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() + basalt::kernels::loop_extra_gdn_slots(lb_, le_, g.qsa_interval));
 
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
@@ -330,7 +338,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     cudaMemset(arena_, 0, arena_b);
     {   // two stamps a layer around the staged copies of a batch window (read between windows to measure the link under load)
-        const size_t nst = (size_t) g.n_layers * 2;
+        const size_t nsteps = std::max<size_t>((size_t) g.n_layers, basalt::kernels::loop_adapter().loaded() ? basalt::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, 0, g.n_layers).size() : 0);
+        const size_t nst = nsteps * 2;
         if (cudaMalloc((void**) &link_st_, nst * 8) != cudaSuccess) { link_st_ = nullptr; (void) cudaGetLastError(); }
         else cudaMemset(link_st_, 0, nst * 8);
     }
@@ -338,7 +347,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (prof_on_) decode_gaps().host_on = true;
     if (next_ == nullptr && exp_flag("host_ev", 0) != 0) decode_events().enable(4000);
     if (prof_on_) {
-        const size_t np = (size_t) g.n_layers * kProfPer + 8;
+        const size_t nsteps_p = std::max<size_t>((size_t) g.n_layers, basalt::kernels::loop_adapter().loaded() ? basalt::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, 0, g.n_layers).size() : 0);
+        const size_t np = nsteps_p * kProfPer + 8;
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }

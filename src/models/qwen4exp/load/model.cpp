@@ -2,6 +2,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "models/qwen4exp/meta.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -48,6 +49,20 @@ int model(Context& context) {
             return 2;
         }
         basalt::kernels::rope_scaling_set(rope_cfg);
+    }
+    if (!o.loop_adapter.empty() || o.loop_passes > 0 || o.loop_cd_omega != 0.0f) {
+        if (o.loop_adapter.empty()) {
+            basalt::log::error("basalt generate", "--loop-passes / --loop-cd-omega given without --loop-adapter");
+            return 2;
+        }
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        std::string summary;
+        if (!basalt::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega,
+                                                g.n_layers, g.n_embd, g.hc, summary, err)) {
+            basalt::log::error("basalt generate", "loop adapter: %s", err.c_str());
+            return 2;
+        }
+        basalt::log::info("basalt generate", "loop adapter: %s (%s)", summary.c_str(), o.loop_adapter.c_str());
     }
     basalt::core::LoadPlan reads;
     std::vector<std::function<bool(std::string&)>> after;

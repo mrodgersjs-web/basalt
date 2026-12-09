@@ -143,6 +143,10 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
+    /// Looped recurrent core adapter (basalt/models/qwen4exp/kernels/loop_adapter.hpp). Opt-in.
+    std::string loop_adapter;
+    int loop_passes = 0;
+    float loop_cd_omega = 0.0f;
 };
 
 /// The verifier's window rows (Options::window_rows once decided).

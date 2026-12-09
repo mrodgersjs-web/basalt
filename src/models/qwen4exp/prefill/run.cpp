@@ -80,9 +80,11 @@ bool Prefill::Run::Chunk::execute() {
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
-    for (int64_t l = LB; l < LE; ++l) {
+    for (size_t k = 0; k < sched.size(); ++k) {
+        sched_k = k;
+        cur_step = &sched[k];
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
-        if (!layer(l)) return false;
+        if (!layer(sched[k].layer)) return false;
     }
     return true;
 }

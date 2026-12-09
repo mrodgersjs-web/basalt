@@ -1,6 +1,7 @@
 // src/kernels/cuda/loop_adapter.cu - Looped Qwen3.8-Flash-Next (qwen4_exp) safetensors loader & CUDA kernels.
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 
 #include <cublas_v2.h>
@@ -22,9 +23,10 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kChunkTok = 256;
+constexpr int kTileTok = 16;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
-constexpr int kCublasMinTok = 8;
+constexpr int kCublasMinTok = 17;
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
@@ -218,20 +220,24 @@ int clamp_slot(int idx, int n_slots, int max_slot) {
 }
 
 struct WorkspaceEntryDev {
-    float* norm_s_w = nullptr;   // [hc_dim]
-    float* norm_a_w = nullptr;   // [hc_dim]
-    float* entry_a = nullptr;    // [entry_rank, 2 * hc_dim]
-    float* entry_b = nullptr;    // [hc_dim, entry_rank]
-    std::vector<float*> gs_eff;  // per extra pass [hc_dim] (already tanh-folded)
-    std::vector<float*> gm_eff;  // per extra pass [hc_dim]
+    float* norm_s_w = nullptr;         // [hc_dim]
+    float* norm_a_w = nullptr;         // [hc_dim]
+    float* entry_a = nullptr;          // [entry_rank, 2 * hc_dim]
+    float* entry_b = nullptr;          // [hc_dim, entry_rank]
+    uint16_t* entry_a_bf16 = nullptr;  // [entry_rank, 2 * hc_dim]
+    uint16_t* entry_b_t_bf16 = nullptr;// [entry_rank, hc_dim]
+    std::vector<float*> gs_eff;        // per extra pass [hc_dim] (already tanh-folded)
+    std::vector<float*> gm_eff;        // per extra pass [hc_dim]
 };
 
 struct CrossPassMixerStepDev {
-    float* norm_w = nullptr;     // [hc_dim]
-    float* mix_a = nullptr;      // [mixer_rank, hc_dim]
-    float* mix_b = nullptr;      // [hc_dim, mixer_rank]
-    std::vector<float*> g_eff;   // per extra pass [hc_dim]
-    std::vector<float*> dk_eff;  // per extra pass [hc_dim]
+    float* norm_w = nullptr;           // [hc_dim]
+    float* mix_a = nullptr;            // [mixer_rank, hc_dim]
+    float* mix_b = nullptr;            // [hc_dim, mixer_rank]
+    uint16_t* mix_a_bf16 = nullptr;    // [mixer_rank, hc_dim]
+    uint16_t* mix_b_t_bf16 = nullptr;  // [mixer_rank, hc_dim]
+    std::vector<float*> g_eff;         // per extra pass [hc_dim]
+    std::vector<float*> dk_eff;        // per extra pass [hc_dim]
 };
 
 struct LoopAdapterStore {
@@ -256,6 +262,7 @@ struct LoopAdapterStore {
     int max_out_dim = 0;
     float* d_ws_ns = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
+    float* d_ws_cat = nullptr;       // [kChunkTok, 2 * hc_dim] ([ns | na] contiguous rows)
     float* d_ws_rms = nullptr;       // [kChunkTok, hc]
 
     void* alloc_dev(size_t bytes, std::string& err) {
@@ -267,6 +274,36 @@ struct LoopAdapterStore {
             return nullptr;
         }
         dev_allocs.push_back(p);
+        return p;
+    }
+
+    uint16_t* upload_bf16(const std::vector<float>& v, std::string& err) {
+        std::vector<uint16_t> tmp(v.size());
+        for (size_t i = 0; i < v.size(); ++i) tmp[i] = bf16_from_f32(v[i]);
+        uint16_t* p = static_cast<uint16_t*>(alloc_dev(tmp.size() * sizeof(uint16_t), err));
+        if (!p) return nullptr;
+        const cudaError_t e = cudaMemcpy(p, tmp.data(), tmp.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            err = std::string("loop_adapter: cudaMemcpy bf16 failed: ") + cudaGetErrorString(e);
+            return nullptr;
+        }
+        return p;
+    }
+
+    uint16_t* upload_transposed_bf16(const std::vector<float>& v, int out_dim, int rank, std::string& err) {
+        std::vector<uint16_t> tmp((size_t) rank * (size_t) out_dim);
+        for (int o = 0; o < out_dim; ++o) {
+            for (int r = 0; r < rank; ++r) {
+                tmp[(size_t) r * (size_t) out_dim + (size_t) o] = bf16_from_f32(v[(size_t) o * (size_t) rank + (size_t) r]);
+            }
+        }
+        uint16_t* p = static_cast<uint16_t*>(alloc_dev(tmp.size() * sizeof(uint16_t), err));
+        if (!p) return nullptr;
+        const cudaError_t e = cudaMemcpy(p, tmp.data(), tmp.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            err = std::string("loop_adapter: cudaMemcpy transposed bf16 failed: ") + cudaGetErrorString(e);
+            return nullptr;
+        }
         return p;
     }
 
@@ -306,6 +343,7 @@ struct LoopAdapterStore {
         max_out_dim = 0;
         d_ws_ns = nullptr;
         d_ws_na = nullptr;
+        d_ws_cat = nullptr;
         d_ws_rms = nullptr;
         ready = false;
         device = -1;
@@ -570,7 +608,7 @@ __global__ void add_f32_to_bf16_rows_kernel(const float* __restrict__ src, uint1
 }
 
 // WorkspaceEntry elementwise combine after cuBLAS computed delta [nt, hc_dim]
-__global__ void workspace_combine_delta_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
+__global__ void workspace_combine_delta_kernel(const float* __restrict__ anchor, const float* __restrict__ cat_ns,
                                                const float* __restrict__ rms_a, const float* __restrict__ delta,
                                                const float* __restrict__ gs_eff, const float* __restrict__ gm_eff,
                                                float* __restrict__ R_out, int n_embd, int hc, int hc_dim) {
@@ -580,7 +618,8 @@ __global__ void workspace_combine_delta_kernel(const float* __restrict__ anchor,
     const int c = j / n_embd;
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
     const float a = anchor[idx];
-    const float s_hat = ns[idx] * rms_a[(size_t) t * (size_t) hc + (size_t) c];
+    const float ns = cat_ns[(size_t) t * (size_t) (2 * hc_dim) + (size_t) j];
+    const float s_hat = ns * rms_a[(size_t) t * (size_t) hc + (size_t) c];
     R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta[idx];
 }
 
@@ -656,6 +695,169 @@ __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const flo
     }
 }
 
+
+// Dual grouped RMSNorm into [ns | na] packed buffer of stride (2 * hc_dim): grid(hc, nt, 2), block(256)
+__global__ void dual_grouped_rmsnorm_cat_kernel(const float* __restrict__ s_ptr, const float* __restrict__ norm_s_w,
+                                                const float* __restrict__ a_ptr, const float* __restrict__ norm_a_w,
+                                                float* __restrict__ cat_out, float* __restrict__ rms_a_out, int n_embd,
+                                                int hc, int hc_dim, float eps) {
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    const int which = blockIdx.z;
+    const int tid = threadIdx.x;
+    const size_t in_base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+    const size_t out_base = (size_t) t * (size_t) (2 * hc_dim) + (size_t) which * (size_t) hc_dim + (size_t) c * (size_t) n_embd;
+    const float* xr = (which == 0 ? s_ptr : a_ptr) + in_base;
+    const float* wr = (which == 0 ? norm_s_w : norm_a_w) + (size_t) c * (size_t) n_embd;
+    float* yr = cat_out + out_base;
+
+    float sum = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float v = xr[i];
+        sum += v * v;
+    }
+    __shared__ float smem[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    sum = warp_sum_f(sum);
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
+        tot = warp_sum_f(tot);
+        if (tid == 0) {
+            const float ms = tot / (float) n_embd + eps;
+            smem[0] = rsqrtf(ms);
+            if (which == 1 && rms_a_out != nullptr) rms_a_out[(size_t) t * (size_t) hc + (size_t) c] = sqrtf(ms);
+        }
+    }
+    __syncthreads();
+    const float inv = smem[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) yr[i] = xr[i] * inv * wr[i];
+}
+
+// Per-row BF16 A projection with vectorized float2/uint32 paired loads (KIND: 0=F32, 1=F16, 2=BF16).
+// Grid(rank, nt), block(128).
+template <int KIND>
+__global__ void lora_proj_a_bf16_rows_kernel(const void* __restrict__ x, int x_ld, const uint16_t* __restrict__ a_bf16,
+                                             float* __restrict__ tmp, int in_dim, int rank) {
+    const int r = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const uint16_t* ar = a_bf16 + (size_t) r * (size_t) in_dim;
+    float sum = 0.0f;
+    if constexpr (KIND == 0) {
+        const float* xr = static_cast<const float*>(x) + (size_t) t * (size_t) x_ld;
+        if ((in_dim & 1) == 0 && (reinterpret_cast<uintptr_t>(xr) & 7u) == 0 &&
+            (reinterpret_cast<uintptr_t>(ar) & 3u) == 0) {
+            const float2* x2 = reinterpret_cast<const float2*>(xr);
+            const uint32_t* a2 = reinterpret_cast<const uint32_t*>(ar);
+            const int n2 = in_dim >> 1;
+            for (int k = tid; k < n2; k += blockDim.x) {
+                const float2 xv = x2[k];
+                const uint32_t w2 = a2[k];
+                sum += xv.x * f32_from_bf16((uint16_t) (w2 & 0xFFFFu)) +
+                       xv.y * f32_from_bf16((uint16_t) (w2 >> 16));
+            }
+        } else {
+            for (int k = tid; k < in_dim; k += blockDim.x) sum += xr[k] * f32_from_bf16(ar[k]);
+        }
+    } else if constexpr (KIND == 1) {
+        const uint16_t* xr = static_cast<const uint16_t*>(x) + (size_t) t * (size_t) x_ld;
+        for (int k = tid; k < in_dim; k += blockDim.x) {
+            sum += __half2float(*reinterpret_cast<const __half*>(&xr[k])) * f32_from_bf16(ar[k]);
+        }
+    } else {
+        const uint16_t* xr = static_cast<const uint16_t*>(x) + (size_t) t * (size_t) x_ld;
+        for (int k = tid; k < in_dim; k += blockDim.x) sum += f32_from_bf16(xr[k]) * f32_from_bf16(ar[k]);
+    }
+    __shared__ float smem[4];
+    const int lane = tid & 31, warp = tid >> 5;
+    sum = warp_sum_f(sum);
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (tid < 4) ? smem[tid] : 0.0f;
+        tot = warp_sum_f(tot);
+        if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+    }
+}
+
+// Coalesced per-row BF16 B projection & add into F32 or BF16 output.
+// Grid((out_dim + 127) / 128, nt), block(128).
+template <bool DST_BF16>
+__global__ void lora_proj_b_add_bf16_rows_kernel(const float* __restrict__ tmp, const uint16_t* __restrict__ b_t_bf16,
+                                                 void* __restrict__ y, int y_ld, int out_dim, int rank) {
+    __shared__ float s_tmp[kMaxRank];
+    const int t = blockIdx.y;
+    const float* tr = tmp + (size_t) t * (size_t) rank;
+    if (threadIdx.x < rank) s_tmp[threadIdx.x] = tr[threadIdx.x];
+    __syncthreads();
+
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= out_dim) return;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        acc += s_tmp[r] * f32_from_bf16(b_t_bf16[(size_t) r * (size_t) out_dim + (size_t) o]);
+    }
+    const size_t yi = (size_t) t * (size_t) y_ld + (size_t) o;
+    if constexpr (DST_BF16) {
+        uint16_t* yp = static_cast<uint16_t*>(y) + yi;
+        *yp = bf16_from_f32(f32_from_bf16(*yp) + acc);
+    } else {
+        static_cast<float*>(y)[yi] += acc;
+    }
+}
+
+// Coalesced WorkspaceEntry combine reading ns from cat_out[t, 0..hc_dim) and entry_b_t_bf16[r, j].
+// Grid((hc_dim + 127) / 128, nt), block(128).
+__global__ void workspace_combine_bf16_rows_kernel(const float* __restrict__ anchor, const float* __restrict__ cat_ns,
+                                                   const float* __restrict__ rms_a, const float* __restrict__ tmp,
+                                                   const uint16_t* __restrict__ entry_b_t_bf16,
+                                                   const float* __restrict__ gs_eff, const float* __restrict__ gm_eff,
+                                                   float* __restrict__ R_out, int n_embd, int hc, int hc_dim, int rank) {
+    __shared__ float s_tmp[kMaxRank];
+    const int t = blockIdx.y;
+    const float* tr = tmp + (size_t) t * (size_t) rank;
+    if (threadIdx.x < rank) s_tmp[threadIdx.x] = tr[threadIdx.x];
+    __syncthreads();
+
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= hc_dim) return;
+    float delta = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        delta += s_tmp[r] * f32_from_bf16(entry_b_t_bf16[(size_t) r * (size_t) hc_dim + (size_t) j]);
+    }
+    const int c = j / n_embd;
+    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+    const float a = anchor[idx];
+    const float ns = cat_ns[(size_t) t * (size_t) (2 * hc_dim) + (size_t) j];
+    const float s_hat = ns * rms_a[(size_t) t * (size_t) hc + (size_t) c];
+    R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta;
+}
+
+// Coalesced CrossPassMixer combine reading mix_b_t_bf16[r, j].
+// Grid((hc_dim + 127) / 128, nt), block(128).
+__global__ void mixer_combine_bf16_rows_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
+                                               const uint16_t* __restrict__ mix_b_t_bf16,
+                                               const float* __restrict__ g_eff, const float* __restrict__ dk_eff,
+                                               float* __restrict__ R_out, int hc_dim, int rank) {
+    __shared__ float s_tmp[kMaxRank];
+    const int t = blockIdx.y;
+    const float* tr = tmp + (size_t) t * (size_t) rank;
+    if (threadIdx.x < rank) s_tmp[threadIdx.x] = tr[threadIdx.x];
+    __syncthreads();
+
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= hc_dim) return;
+    float delta = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        delta += s_tmp[r] * f32_from_bf16(mix_b_t_bf16[(size_t) r * (size_t) hc_dim + (size_t) j]);
+    }
+    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+    const float xv = x[idx];
+    R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta;
+}
+
 const char* target_suffix(LoopTarget t) {
     switch (t) {
         case LoopTarget::kGdnQkv: return "linear_attn.in_proj_qkv";
@@ -721,6 +923,10 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
     if (!dst.a) return false;
     dst.b_eff = st.upload_f32(b_eff, err);
     if (!dst.b_eff) return false;
+    dst.a_bf16 = st.upload_bf16(ta.data, err);
+    if (!dst.a_bf16) return false;
+    dst.b_t_bf16 = st.upload_transposed_bf16(b_eff, out_dim, rank, err);
+    if (!dst.b_t_bf16) return false;
     dst.in_dim = in_dim;
     dst.out_dim = out_dim;
     dst.rank = rank;
@@ -769,7 +975,10 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         st.we.norm_a_w = st.upload_f32(na_w->data, err);
         st.we.entry_a = st.upload_f32(ea->data, err);
         st.we.entry_b = st.upload_f32(eb->data, err);
-        if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a || !st.we.entry_b) {
+        st.we.entry_a_bf16 = st.upload_bf16(ea->data, err);
+        st.we.entry_b_t_bf16 = st.upload_transposed_bf16(eb->data, (int) cfg.hc_dim, cfg.entry_rank, err);
+        if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a || !st.we.entry_b ||
+            !st.we.entry_a_bf16 || !st.we.entry_b_t_bf16) {
             st.reset();
             return false;
         }
@@ -827,7 +1036,12 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         mx.norm_w = st.upload_f32(nw->data, err);
         mx.mix_a = st.upload_f32(ma->data, err);
         mx.mix_b = st.upload_f32(mb->data, err);
-        if (!mx.norm_w || !mx.mix_a || !mx.mix_b) { st.reset(); return false; }
+        mx.mix_a_bf16 = st.upload_bf16(ma->data, err);
+        mx.mix_b_t_bf16 = st.upload_transposed_bf16(mb->data, (int) cfg.hc_dim, cfg.mixer_rank, err);
+        if (!mx.norm_w || !mx.mix_a || !mx.mix_b || !mx.mix_a_bf16 || !mx.mix_b_t_bf16) {
+            st.reset();
+            return false;
+        }
         mx.g_eff.resize((size_t) extra_p, nullptr);
         mx.dk_eff.resize((size_t) extra_p, nullptr);
         auto it_gp = tensors.find(pfx + "gamma_pass");
@@ -915,13 +1129,17 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     st.d_out_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_out_dim * sizeof(float), err));
     st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
     st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
+    st.d_ws_cat = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * 2 * (size_t) cfg.hc_dim * sizeof(float), err));
     st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
-    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_out_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
+    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_out_tmp || !st.d_ws_ns || !st.d_ws_na ||
+        !st.d_ws_cat || !st.d_ws_rms) {
         st.reset();
         return false;
     }
     if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
         st.blas = nullptr;  // graceful fallback to custom kernels
+    } else {
+        cublasSetMathMode(st.blas, CUBLAS_TF32_TENSOR_OP_MATH);
     }
 
     cfg.total_lora_hooks = total_hooks;
@@ -1309,34 +1527,31 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step = use_blas ? kChunkTok : kTileTok;
+    for (int t0 = 0; t0 < n_tok; t0 += step) {
+        const int nt = std::min(step, n_tok - t0);
         const float* a_ptr = anchor + (size_t) t0 * (size_t) hc_dim;
         const float* s_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
 
-        grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
-            s_ptr, st.we.norm_s_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
-        grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
-            a_ptr, st.we.norm_a_w, st.d_ws_na, st.d_ws_rms, n_embd, hc, kRmsEps);
         if (use_blas) {
-            // entry_a is [rank, 2*hc_dim] row-major; split into A_left and A_right with lda = 2*hc_dim
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a, 2 * hc_dim,
-                        st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a + hc_dim, 2 * hc_dim,
-                        st.d_ws_na, hc_dim, &one, st.d_lora_tmp, rank);
-            // Reuse st.d_ws_na as delta [nt, hc_dim] = tmp @ entry_b^T
+            dual_grouped_rmsnorm_cat_kernel<<<dim3((unsigned) hc, (unsigned) nt, 2u), 256, 0, cs>>>(
+                s_ptr, st.we.norm_s_w, a_ptr, st.we.norm_a_w, st.d_ws_cat, st.d_ws_rms, n_embd, hc, hc_dim, kRmsEps);
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, 2 * hc_dim, &one, st.we.entry_a, 2 * hc_dim,
+                        st.d_ws_cat, 2 * hc_dim, &zero, st.d_lora_tmp, rank);
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, rank, st.d_lora_tmp,
                         rank, &zero, st.d_ws_na, hc_dim);
             workspace_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
+                a_ptr, st.d_ws_cat, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
                 st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim);
         } else {
-            workspace_proj_a_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
-                st.d_ws_ns, st.d_ws_na, st.we.entry_a, st.d_lora_tmp, hc_dim, rank);
-            workspace_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
-                st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
+            dual_grouped_rmsnorm_cat_kernel<<<dim3((unsigned) hc, (unsigned) nt, 2u), 256, 0, cs>>>(
+                s_ptr, st.we.norm_s_w, a_ptr, st.we.norm_a_w, st.d_ws_cat, st.d_ws_rms, n_embd, hc, hc_dim, kRmsEps);
+            bf16_gemv_fp32_mmvf_multi(st.d_ws_cat, 2 * hc_dim, st.we.entry_a_bf16, st.d_lora_tmp, rank,
+                                      2 * hc_dim, rank, nt, cs);
+            workspace_combine_bf16_rows_kernel<<<dim3((unsigned) ((hc_dim + 127) / 128), (unsigned) nt), 128, 0, cs>>>(
+                a_ptr, st.d_ws_cat, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b_t_bf16,
+                st.we.gs_eff[(size_t) pass_idx], st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
         }
     }
 }
@@ -1357,8 +1572,9 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step = use_blas ? kChunkTok : kTileTok;
+    for (int t0 = 0; t0 < n_tok; t0 += step) {
+        const int nt = std::min(step, n_tok - t0);
         const float* x_ptr = x + (size_t) t0 * (size_t) hc_dim;
         const float* mp_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
@@ -1373,11 +1589,10 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
             mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
         } else {
-            lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
-                st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
-            mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
-                hc_dim, rank);
+            bf16_gemv_fp32_mmvf_multi(st.d_ws_ns, hc_dim, mx.mix_a_bf16, st.d_lora_tmp, rank, hc_dim, rank, nt, cs);
+            mixer_combine_bf16_rows_kernel<<<dim3((unsigned) ((hc_dim + 127) / 128), (unsigned) nt), 128, 0, cs>>>(
+                x_ptr, st.d_lora_tmp, mx.mix_b_t_bf16, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx],
+                o_ptr, hc_dim, rank);
         }
     }
 }
@@ -1391,13 +1606,13 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
-    // Note: shared_expert in verify decode runs on a side stream (n_tok <= 8); prefill is single-stream.
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step = use_blas ? kChunkTok : kTileTok;
+    for (int t0 = 0; t0 < n_tok; t0 += step) {
+        const int nt = std::min(step, n_tok - t0);
         const float* xp = x + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
@@ -1406,10 +1621,10 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
                         lp->rank, &one, yp, y_ld);
         } else {
-            lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
-                                                                                             lp->in_dim, lp->rank);
-            lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            lora_proj_a_bf16_rows_kernel<0><<<dim3((unsigned) lp->rank, (unsigned) nt), 128, 0, cs>>>(
+                xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
+            lora_proj_b_add_bf16_rows_kernel<false><<<dim3((unsigned) ((lp->out_dim + 127) / 128), (unsigned) nt), 128, 0, cs>>>(
+                tmp, lp->b_t_bf16, yp, y_ld, lp->out_dim, lp->rank);
         }
     }
 }
@@ -1428,8 +1643,9 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step = use_blas ? kChunkTok : kTileTok;
+    for (int t0 = 0; t0 < n_tok; t0 += step) {
+        const int nt = std::min(step, n_tok - t0);
         const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
@@ -1441,10 +1657,10 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
                         lp->rank, &one, yp, y_ld);
         } else {
-            lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
-                                                                                             lp->in_dim, lp->rank);
-            lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            lora_proj_a_bf16_rows_kernel<1><<<dim3((unsigned) lp->rank, (unsigned) nt), 128, 0, cs>>>(
+                xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
+            lora_proj_b_add_bf16_rows_kernel<false><<<dim3((unsigned) ((lp->out_dim + 127) / 128), (unsigned) nt), 128, 0, cs>>>(
+                tmp, lp->b_t_bf16, yp, y_ld, lp->out_dim, lp->rank);
         }
     }
 }
@@ -1463,8 +1679,9 @@ void loop_lora_add_bf16_to_f32(const uint16_t* x_bf16, int x_ld, float* y, int y
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step = use_blas ? kChunkTok : kTileTok;
+    for (int t0 = 0; t0 < n_tok; t0 += step) {
+        const int nt = std::min(step, n_tok - t0);
         const uint16_t* xp = x_bf16 + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
@@ -1476,10 +1693,10 @@ void loop_lora_add_bf16_to_f32(const uint16_t* x_bf16, int x_ld, float* y, int y
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
                         lp->rank, &one, yp, y_ld);
         } else {
-            lora_proj_a_bf16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
-                                                                                              lp->in_dim, lp->rank);
-            lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            lora_proj_a_bf16_rows_kernel<2><<<dim3((unsigned) lp->rank, (unsigned) nt), 128, 0, cs>>>(
+                xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
+            lora_proj_b_add_bf16_rows_kernel<false><<<dim3((unsigned) ((lp->out_dim + 127) / 128), (unsigned) nt), 128, 0, cs>>>(
+                tmp, lp->b_t_bf16, yp, y_ld, lp->out_dim, lp->rank);
         }
     }
 }
@@ -1498,8 +1715,9 @@ void loop_lora_add_bf16_to_bf16(const uint16_t* x_bf16, int x_ld, uint16_t* y_bf
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step = use_blas ? kChunkTok : kTileTok;
+    for (int t0 = 0; t0 < n_tok; t0 += step) {
+        const int nt = std::min(step, n_tok - t0);
         const uint16_t* xp = x_bf16 + (size_t) t0 * (size_t) x_ld;
         uint16_t* yp = y_bf16 + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
@@ -1514,10 +1732,10 @@ void loop_lora_add_bf16_to_bf16(const uint16_t* x_bf16, int x_ld, uint16_t* y_bf
             add_f32_to_bf16_rows_kernel<<<(unsigned) ((total_out + 255) / 256), 256, 0, cs>>>(
                 st.d_out_tmp, yp, y_ld, lp->out_dim, nt);
         } else {
-            lora_proj_a_bf16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
-                                                                                              lp->in_dim, lp->rank);
-            lora_proj_b_add_bf16_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            lora_proj_a_bf16_rows_kernel<2><<<dim3((unsigned) lp->rank, (unsigned) nt), 128, 0, cs>>>(
+                xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
+            lora_proj_b_add_bf16_rows_kernel<true><<<dim3((unsigned) ((lp->out_dim + 127) / 128), (unsigned) nt), 128, 0, cs>>>(
+                tmp, lp->b_t_bf16, yp, y_ld, lp->out_dim, lp->rank);
         }
     }
 }
@@ -1536,8 +1754,9 @@ void loop_lora_add_f16_to_bf16(const uint16_t* x_f16, int x_ld, uint16_t* y_bf16
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step = use_blas ? kChunkTok : kTileTok;
+    for (int t0 = 0; t0 < n_tok; t0 += step) {
+        const int nt = std::min(step, n_tok - t0);
         const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
         uint16_t* yp = y_bf16 + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
@@ -1552,10 +1771,10 @@ void loop_lora_add_f16_to_bf16(const uint16_t* x_f16, int x_ld, uint16_t* y_bf16
             add_f32_to_bf16_rows_kernel<<<(unsigned) ((total_out + 255) / 256), 256, 0, cs>>>(
                 st.d_out_tmp, yp, y_ld, lp->out_dim, nt);
         } else {
-            lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
-                                                                                             lp->in_dim, lp->rank);
-            lora_proj_b_add_bf16_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+            lora_proj_a_bf16_rows_kernel<1><<<dim3((unsigned) lp->rank, (unsigned) nt), 128, 0, cs>>>(
+                xp, x_ld, lp->a_bf16, tmp, lp->in_dim, lp->rank);
+            lora_proj_b_add_bf16_rows_kernel<true><<<dim3((unsigned) ((lp->out_dim + 127) / 128), (unsigned) nt), 128, 0, cs>>>(
+                tmp, lp->b_t_bf16, yp, y_ld, lp->out_dim, lp->rank);
         }
     }
 }

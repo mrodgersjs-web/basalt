@@ -44,7 +44,7 @@ bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable
         reads.add(sc);
         wt.set_i8(t.name, codes, scales);
         // decode reads the same copy as a native matrix of the int8-row form, the scales right after the codes
-        if (q8_1 != nullptr && basalt::core::NativeDense::projection_name(t.name) &&
+        if (q8_1 != nullptr && t.in % 256 == 0 && basalt::core::NativeDense::projection_name(t.name) &&
             !wt.set_native(t.name, codes, basalt::kernels::kNativeI8Row, q8_1)) {
             err = "dense_i8: " + t.name + " also has GGUF blocks loaded";
             return false;

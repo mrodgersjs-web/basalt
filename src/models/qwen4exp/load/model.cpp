@@ -4,6 +4,7 @@
 #include "models/qwen4exp/meta.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "context.hpp"
+#include "dense_i8.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -109,7 +110,8 @@ int model(Context& context) {
         if (const basalt::core::Json* di = context.model_file->meta().get("dense_i8"))
             if (const basalt::core::Json* t = di->get("tensors"))
                 for (const auto& kv : t->members)
-                    if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
+                    if (DenseI8::decode_native_entry(kv.second) && basalt::core::NativeDense::projection_name(kv.first))
+                        skip.insert(kv.first);
         skip.insert("output.weight");
         // a PLE key the dense index holds in BF16 stays in the arena
         if (!basalt::core::NativeDense::keep_unquantized_ple_key(pack_files, skip, err)) {

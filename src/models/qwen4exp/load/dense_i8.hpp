@@ -37,6 +37,18 @@ public:
     };
     static constexpr uint64_t kAlign = 256;
 
+    static bool supported_entry(const basalt::core::Json& e) {
+        const basalt::core::Json *in = e.get("in"), *out = e.get("out");
+        return in != nullptr && out != nullptr &&
+               in->u64() > 0 && out->u64() > 0 &&
+               in->u64() % 128 == 0 && out->u64() % 128 == 0;
+    }
+
+    static bool decode_native_entry(const basalt::core::Json& e) {
+        const basalt::core::Json *in = e.get("in");
+        return supported_entry(e) && in->u64() % 256 == 0;
+    }
+
     static int64_t layer_of(const std::string& name) {
         if (name.rfind("blk.", 0) != 0) return -1;
         char* end = nullptr;
@@ -64,6 +76,7 @@ public:
                 err = "dense_i8: " + name + " lacks its offset, scales_offset, in or out";
                 return false;
             }
+            if (in->u64() % 128 != 0 || out->u64() % 128 != 0) continue;
             Tensor t;
             t.name = name;
             t.layer = layer_of(name);

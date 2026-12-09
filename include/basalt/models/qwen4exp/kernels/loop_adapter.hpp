@@ -33,8 +33,10 @@ enum class LoopTarget : int {
 };
 
 struct LoopLoraPair {
-    const float* a = nullptr;      ///< device [rank, in_dim] FP32 row-major
-    const float* b_eff = nullptr;  ///< device [out_dim, rank] FP32 row-major (alpha/rank * pass_gate pre-folded)
+    const float* a = nullptr;         ///< device [rank, in_dim] FP32 row-major
+    const float* b_eff = nullptr;     ///< device [out_dim, rank] FP32 row-major (alpha/rank * pass_gate pre-folded)
+    const uint16_t* a_bf16 = nullptr; ///< device [rank, in_dim] BF16 row-major
+    const uint16_t* b_t_bf16 = nullptr; ///< device [rank, out_dim] BF16 row-major (transposed for coalesced decode)
     int in_dim = 0;
     int out_dim = 0;
     int rank = 0;
